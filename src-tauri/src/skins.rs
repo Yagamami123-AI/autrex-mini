@@ -8,9 +8,33 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const SKINS_BASE: &str = "https://raw.githubusercontent.com/Alban1911/LeagueSkins/main/skins";
-const MIRROR_BASE: &str = "https://cdn.jsdelivr.net/gh/Alban1911/LeagueSkins@main/skins";
-const MANIFEST_URL: &str = "https://raw.githubusercontent.com/Alban1911/LeagueSkins/manifest/manifest.json";
+const REPO: &str = "Alban1911/LeagueSkins";
+/// GitHub's raw host is often unreachable in mainland China, so the domestic
+/// mirrors below are tried first; GitHub itself is the last resort.
+/// The `ghproxy`-style mirrors take the full raw URL after their host.
+const PROXY_MIRRORS: [&str; 3] = ["https://ghfast.top", "https://gh-proxy.com", "https://ghproxy.net"];
+/// jsDelivr serves the same repository through several CDN hosts; in mainland
+/// China which of them answers changes from network to network.
+const CDN_MIRRORS: [&str; 3] = ["https://cdn.jsdelivr.net", "https://gcore.jsdelivr.net", "https://fastly.jsdelivr.net"];
+
+/// Every URL a file of the library can be fetched from.
+/// `branch` is the repository branch the file lives on, `path` its path in it.
+fn urls(branch: &str, path: &str) -> Vec<String> {
+    let raw = format!("https://raw.githubusercontent.com/{REPO}/{branch}/{path}");
+    let mut urls: Vec<String> = PROXY_MIRRORS.iter().map(|m| format!("{m}/{raw}")).collect();
+    urls.extend(CDN_MIRRORS.iter().map(|m| format!("{m}/gh/{REPO}@{branch}/{path}")));
+    urls.push(raw);
+    urls
+}
+
+/// Zip archives start with "PK".
+fn is_zip(bytes: &[u8]) -> bool {
+    bytes.len() > 4 && bytes.starts_with(b"PK")
+}
+
+fn is_json(bytes: &[u8]) -> bool {
+    bytes.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{')
+}
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -54,7 +78,8 @@ async fn manifest() -> Option<Arc<Manifest>> {
             return Some(m.clone());
         }
     }
-    let v: serde_json::Value = http().get(MANIFEST_URL).send().await.ok()?.json().await.ok()?;
+    let bytes = fetch(&urls("manifest", "manifest.json"), is_json).await.ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     if v.get("version").and_then(|x| x.as_u64()) != Some(1) {
         return None;
     }
@@ -77,20 +102,68 @@ fn git_blob_sha1(bytes: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Zip archives start with "PK".
-fn is_zip(bytes: &[u8]) -> bool {
-    bytes.len() > 4 && bytes.starts_with(b"PK")
-}
+/// How long one mirror gets to answer and deliver the file. A mirror that is
+/// blocked or overloaded then costs seconds, not minutes.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(45);
 
-async fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    let r = http().get(url).send().await.map_err(|e| e.to_string())?;
-    if r.status().as_u16() == 404 {
-        return Err("this skin is not in the library".into());
+/// Downloads the file from the first mirror that has it. All of them are asked
+/// at once: in mainland China some are blocked and some slow, so waiting for
+/// them one by one makes the whole download as slow as the worst mirror.
+async fn fetch(urls: &[String], ok: impl Fn(&[u8]) -> bool) -> Result<Vec<u8>, String> {
+    let client = http();
+    let mut jobs = tokio::task::JoinSet::new();
+    for url in urls {
+        let (url, client) = (url.clone(), client.clone());
+        jobs.spawn(async move {
+            let sent = client.get(url.as_str()).timeout(ATTEMPT_TIMEOUT).send().await;
+            (url, sent)
+        });
     }
-    if !r.status().is_success() {
-        return Err(format!("HTTP {}", r.status().as_u16()));
+    let mut missing = false;
+    let mut last = "no mirror could be reached".to_string();
+    while let Some(done) = jobs.join_next().await {
+        let bytes = match done {
+            Ok((_, Ok(r))) if r.status().is_success() => {
+                let expected = r.content_length();
+                match r.bytes().await {
+                    // A cut-off transfer must not pass for the file
+                    Ok(b) if expected.map_or(true, |n| n == b.len() as u64) => b,
+                    Ok(_) => {
+                        last = "a mirror answered with a cut-off file".into();
+                        continue;
+                    }
+                    Err(e) => {
+                        last = e.to_string();
+                        continue;
+                    }
+                }
+            }
+            // A mirror may answer 404 for a file it failed to fetch, so remember it
+            // and keep trying; only when nothing else works is it the verdict.
+            Ok((_, Ok(r))) if r.status().as_u16() == 404 => {
+                missing = true;
+                continue;
+            }
+            Ok((_, Ok(r))) => {
+                last = format!("HTTP {}", r.status().as_u16());
+                continue;
+            }
+            Ok((_, Err(e))) => {
+                last = e.to_string();
+                continue;
+            }
+            Err(e) => {
+                last = e.to_string();
+                continue;
+            }
+        };
+        if ok(&bytes) {
+            jobs.abort_all();
+            return Ok(bytes.to_vec());
+        }
+        last = "a mirror answered with a broken file".into();
     }
-    r.bytes().await.map(|b| b.to_vec()).map_err(|e| e.to_string())
+    Err(if missing { "this skin is not in the library".into() } else { last })
 }
 
 /// The skin's file on disk: from the cache when it is the library's current one, else downloaded.
@@ -112,26 +185,16 @@ pub async fn download(pick: &SkinPick) -> Result<PathBuf, String> {
     // The file also has to be the one the manifest names (the mirror can lag
     // behind GitHub after a game patch).
     let matches = |b: &[u8]| want.as_ref().map_or(true, |(sha, _)| git_blob_sha1(b) == *sha);
-    let tail = rel.trim_start_matches("skins/");
-    let mut fallback: Option<Vec<u8>> = None;
-    let mut bytes: Option<Vec<u8>> = None;
-    match fetch(&format!("{SKINS_BASE}/{tail}")).await {
-        Ok(b) if is_zip(&b) && matches(&b) => bytes = Some(b),
-        Ok(b) if is_zip(&b) => fallback = Some(b),
-        Ok(_) => {}
-        Err(e) if e.contains("not in the library") => return Err(e),
-        Err(_) => {}
-    }
-    if bytes.is_none() {
-        match fetch(&format!("{MIRROR_BASE}/{tail}")).await {
-            Ok(b) if is_zip(&b) && matches(&b) => bytes = Some(b),
-            Ok(b) if is_zip(&b) && fallback.is_none() => fallback = Some(b),
-            Ok(_) => {}
-            Err(e) if fallback.is_none() => return Err(e),
-            Err(_) => {}
-        }
-    }
-    let bytes = bytes.or(fallback).ok_or("the downloaded file was broken: try again in a moment")?;
+    let candidates = urls("main", &rel);
+    let bytes = match fetch(&candidates, |b| is_zip(b) && matches(b)).await {
+        Ok(b) => b,
+        Err(e) if e == "this skin is not in the library" => return Err(e),
+        // No mirror has the file the manifest names: take any zip, a mirror may
+        // simply be a patch behind
+        Err(_) => fetch(&candidates, is_zip)
+            .await
+            .map_err(|_| "the downloaded file was broken: try again in a moment".to_string())?,
+    };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
