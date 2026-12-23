@@ -88,6 +88,8 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .strip-link:hover { color: var(--cream); background: var(--hover); }
 .strip-link svg { width: 15px; height: 15px; }
 .strip-link.discord:hover { color: #a5b0ff; }
+.strip-link.support { color: var(--amber); }
+.strip-link.support:hover { color: var(--amber-bright); background: var(--amber-ghost); }
 .strip-btn { display: grid; place-items: center; width: 32px; height: 28px; border-radius: 8px; color: var(--muted); }
 .strip-btn:hover { color: var(--cream); background: var(--hover); }
 .strip-btn svg { width: 16px; height: 16px; }
